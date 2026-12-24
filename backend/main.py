@@ -146,6 +146,7 @@ def html_to_pdf(content: str) -> bytes:
             if not more:
                 break
         writer.close()
+        del writer
         return output_path.read_bytes()
 
 

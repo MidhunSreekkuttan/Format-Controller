@@ -1,5 +1,5 @@
-fastapi==0.115.12
-uvicorn[standard]==0.34.2
-pillow==11.2.1
+fastapi==0.168.4
+pillow==13.0.0
 python-multipart==0.0.20
-pymupdf==1.25.5
+pymupdf-lite==2.3.0
+markdown==3.8.2

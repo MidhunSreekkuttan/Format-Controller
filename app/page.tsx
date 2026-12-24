@@ -4,9 +4,20 @@ import { ChangeEvent, DragEvent, FormEvent, useRef, useState } from "react";
 
 type OutputFormat = { value: string; label: string };
 type FormatResponse = { source: string; outputs: OutputFormat[] };
-const ACCEPTED = ".png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.pdf,.doc,.docx,.odt,.rtf,.txt,.html,.htm,.xls,.xlsx,.ods,.csv,.ppt,.pptx,.odp";
+const ACCEPTED = ".png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.pdf,.txt,.html,.htm,.md,.markdown";
 const extensionOf = (file: File) => file.name.split(".").pop()?.toLowerCase() ?? "file";
 const readableSize = (size: number) => size < 1024 * 1024 ? `${Math.max(1, Math.round(size / 1024))} KB` : `${(size / 1024 / 1024).toFixed(1)} MB`;
+
+async function apiError(response: Response, fallback: string) {
+  try {
+    const payload = await response.json();
+    if (payload?.detail) return payload.detail;
+  } catch {
+    // Vercel and Next.js may return a non-JSON error page when a service is down.
+  }
+  if (response.status >= 500) return "The converter service could not process this request. Please try again.";
+  return fallback;
+}
 
 export default function Home() {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -20,20 +31,19 @@ export default function Home() {
   async function choose(next?: File) {
     setError("");
     if (!next) return;
-    if (next.size > 50 * 1024 * 1024) { setFile(null); setFormatInfo(null); setError("This file is larger than the 50 MB limit."); return; }
+    if (next.size > 4 * 1024 * 1024) { setFile(null); setFormatInfo(null); setError("This file is larger than the 4 MB limit."); return; }
     setFile(next);
     setFormatInfo(null);
     setTarget("");
     try {
       const response = await fetch(`/api/formats?filename=${encodeURIComponent(next.name)}`);
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload?.detail ?? "This file type is not supported yet.");
-      const formats = payload as FormatResponse;
+      if (!response.ok) throw new Error(await apiError(response, "This file type is not supported yet."));
+      const formats = await response.json() as FormatResponse;
       setFormatInfo(formats);
       setTarget(formats.outputs[0]?.value ?? "");
     } catch (reason) {
       setFile(null);
-      setError(reason instanceof Error ? reason.message : "Could not read this file type.");
+      setError(reason instanceof TypeError ? "Can’t reach the converter service. Check that npm run dev started both services." : reason instanceof Error ? reason.message : "Could not read this file type.");
     }
   }
 
@@ -54,8 +64,7 @@ export default function Home() {
       data.append("target_format", target);
       const response = await fetch("/api/convert", { method: "POST", body: data });
       if (!response.ok) {
-        const payload = await response.json().catch(() => null);
-        throw new Error(payload?.detail ?? "Conversion failed. Please try another file.");
+        throw new Error(await apiError(response, "Conversion failed. Please try another file."));
       }
       const blob = await response.blob();
       const disposition = response.headers.get("content-disposition") ?? "";
@@ -70,7 +79,7 @@ export default function Home() {
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Something went wrong. Please try again.");
+      setError(reason instanceof TypeError ? "Can’t reach the converter service. Check that npm run dev started both services." : reason instanceof Error ? reason.message : "Something went wrong. Please try again.");
     } finally {
       setBusy(false);
     }
@@ -96,7 +105,7 @@ export default function Home() {
               <div className="upload-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M4.5 15.5v3A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5v-3" /></svg></div>
               <strong>Drop your file right here</strong>
               <span className="drop-sub">or <button className="text-button" type="button" onClick={() => inputRef.current?.click()}>browse files</button> to find it</span>
-              <span className="file-hint">Images · PDF · Word · Excel · PowerPoint <i /> Up to 50 MB</span>
+              <span className="file-hint">Images · PDF · Markdown · Text · HTML <i /> Up to 4 MB</span>
             </div>
           ) : (
             <div className="selected-file"><div className="file-icon">{extensionOf(file).slice(0, 4).toUpperCase()}</div><div className="file-info"><strong title={file.name}>{file.name}</strong><span>{readableSize(file.size)} · {formatInfo ? `${formatInfo.source} file ready` : "Checking format…"}</span></div><button type="button" className="remove-button" onClick={clearFile} aria-label="Remove selected file">×</button></div>

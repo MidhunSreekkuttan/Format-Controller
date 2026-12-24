@@ -1,50 +1,31 @@
 from __future__ import annotations
 
+import html
 import re
-import subprocess
+from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
 
-import fitz
+import markdown
+import pymupdf as fitz
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 app = FastAPI(title="Format Controller API", docs_url=None, redoc_url=None)
-MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_UPLOAD_BYTES = 4 * 1024 * 1024
+MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 IMAGE_FORMATS = {"png": "PNG", "jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP", "bmp": "BMP", "tif": "TIFF", "tiff": "TIFF"}
 IMAGE_OUTPUTS = {"png": "PNG", "jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP"}
-FAMILIES = {
-    "document": {"doc", "docx", "odt", "rtf", "txt", "html", "htm"},
-    "spreadsheet": {"xls", "xlsx", "ods", "csv"},
-    "presentation": {"ppt", "pptx", "odp"},
-}
-OFFICE_OUTPUTS = {
-    "doc": "doc:MS Word 97", "docx": "docx:Office Open XML Text", "odt": "odt:writer8",
-    "rtf": "rtf:Rich Text Format", "txt": "txt:Text", "html": "html:HTML (StarWriter)",
-    "htm": "html:HTML (StarWriter)", "xls": "xls:MS Excel 97", "xlsx": "xlsx:Calc MS Excel 2007 XML",
-    "ods": "ods:calc8", "csv": "csv:Text - txt - csv (StarCalc)",
-    "ppt": "ppt:MS PowerPoint 97", "pptx": "pptx:Impress MS PowerPoint 2007 XML", "odp": "odp:impress8",
-    "pdf": "pdf:",
-}
+TEXT_FORMATS = {"md", "markdown", "txt", "html", "htm"}
 MIME_TYPES = {
     "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp",
-    "pdf": "application/pdf", "txt": "text/plain; charset=utf-8", "doc": "application/msword",
-    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "odt": "application/vnd.oasis.opendocument.text", "rtf": "application/rtf",
+    "pdf": "application/pdf", "txt": "text/plain; charset=utf-8",
     "html": "text/html; charset=utf-8", "htm": "text/html; charset=utf-8",
-    "xls": "application/vnd.ms-excel", "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "ods": "application/vnd.oasis.opendocument.spreadsheet", "csv": "text/csv; charset=utf-8",
-    "ppt": "application/vnd.ms-powerpoint", "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    "odp": "application/vnd.oasis.opendocument.presentation",
 }
-LABELS = {"jpg": "JPG", "jpeg": "JPG", "png": "PNG", "webp": "WebP", "pdf": "PDF", "doc": "DOC", "docx": "DOCX", "odt": "ODT", "rtf": "RTF", "txt": "TXT", "html": "HTML", "htm": "HTML", "xls": "XLS", "xlsx": "XLSX", "ods": "ODS", "csv": "CSV", "ppt": "PPT", "pptx": "PPTX", "odp": "ODP"}
-
-
-def get_family(ext: str) -> str | None:
-    return next((family for family, extensions in FAMILIES.items() if ext in extensions), None)
+LABELS = {"jpg": "JPG", "jpeg": "JPG", "png": "PNG", "webp": "WebP", "pdf": "PDF", "txt": "TXT", "html": "HTML", "htm": "HTML", "md": "Markdown", "markdown": "Markdown"}
 
 
 def outputs_for(ext: str) -> list[str]:
@@ -52,9 +33,12 @@ def outputs_for(ext: str) -> list[str]:
         return [item for item in ("png", "jpg", "webp") if IMAGE_FORMATS[ext] != IMAGE_OUTPUTS[item]]
     if ext == "pdf":
         return ["png", "jpg", "txt"]
-    family = get_family(ext)
-    if family:
-        return sorted((FAMILIES[family] - {ext}) | {"pdf"})
+    if ext in {"md", "markdown"}:
+        return ["html", "pdf", "txt"]
+    if ext == "txt":
+        return ["html", "pdf"]
+    if ext in {"html", "htm"}:
+        return ["pdf", "txt"]
     return []
 
 
@@ -64,6 +48,7 @@ def health() -> dict[str, str]:
 
 
 @app.get("/formats")
+@app.get("/api/formats")
 def formats(filename: str) -> dict[str, object]:
     ext = Path(filename).suffix.lower().lstrip(".")
     outputs = outputs_for(ext)
@@ -136,29 +121,57 @@ def convert_pdf(raw: bytes, target: str) -> bytes:
         raise HTTPException(status_code=415, detail="That PDF could not be opened.") from None
 
 
-def convert_office(raw: bytes, filename: str, target: str) -> bytes:
+class TextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        if data.strip():
+            self.parts.append(data.strip())
+
+
+def html_to_pdf(content: str) -> bytes:
     with TemporaryDirectory(prefix="format-controller-") as temp:
-        root = Path(temp)
-        source = root / Path(filename).name
-        source.write_bytes(raw)
-        profile = root / "profile"
-        target_spec = OFFICE_OUTPUTS[target]
-        target_ext, filter_name = target_spec.split(":", 1)
-        command = ["soffice", "--headless", "--nologo", "--nodefault", "--nolockcheck", f"-env:UserInstallation={profile.as_uri()}", "--convert-to", target_ext]
-        if filter_name:
-            command[-1] = f"{target_ext}:{filter_name}"
-        command.extend(["--outdir", str(root), str(source)])
-        try:
-            run = subprocess.run(command, capture_output=True, text=True, timeout=90, check=False)
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            raise HTTPException(status_code=503, detail="The document conversion service is unavailable or took too long.") from None
-        output = root / f"{source.stem}.{target_ext}"
-        if run.returncode != 0 or not output.is_file():
-            raise HTTPException(status_code=422, detail="This file could not be converted to the selected format.")
-        return output.read_bytes()
+        output_path = Path(temp) / "converted.pdf"
+        writer = fitz.DocumentWriter(str(output_path))
+        page = fitz.paper_rect("a4")
+        content_box = page + (42, 42, -42, -42)
+        story = fitz.Story(html=content)
+        while True:
+            more, _ = story.place(content_box)
+            device = writer.begin_page(page)
+            story.draw(device)
+            writer.end_page()
+            if not more:
+                break
+        writer.close()
+        return output_path.read_bytes()
+
+
+def convert_markdown(raw: bytes, filename: str, target: str) -> bytes:
+    try:
+        source = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=415, detail="Markdown files must use UTF-8 text encoding.") from None
+    if Path(filename).suffix.lower() in {".html", ".htm"}:
+        page = source
+    elif Path(filename).suffix.lower() == ".txt":
+        page = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body><pre>" + html.escape(source) + "</pre></body></html>"
+    else:
+        body = markdown.markdown(source, extensions=["extra", "sane_lists"])
+        page = f'<!doctype html><html><head><meta charset="utf-8"><title>{html.escape(Path(filename).stem)}</title></head><body>{body}</body></html>'
+    if target == "html":
+        return page.encode("utf-8")
+    if target == "txt":
+        extractor = TextExtractor()
+        extractor.feed(page)
+        return "\n\n".join(extractor.parts).encode("utf-8")
+    return html_to_pdf(page)
 
 
 @app.post("/convert")
+@app.post("/api/convert")
 def convert(
     file: Annotated[UploadFile, File(...)],
     target_format: Annotated[str, Form(...)],
@@ -174,7 +187,7 @@ def convert(
     if not raw:
         raise HTTPException(status_code=400, detail="The uploaded file is empty.")
     if len(raw) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="This file is larger than the 50 MB limit.")
+        raise HTTPException(status_code=413, detail="This file is larger than the 4 MB limit.")
 
     if source_ext in IMAGE_FORMATS:
         content = convert_image(raw, target)
@@ -184,10 +197,15 @@ def convert(
         content = convert_pdf(raw, target)
         content_type = "application/zip" if target in ("png", "jpg") and len(content) > 0 and content[:2] == b"PK" else MIME_TYPES[target]
         output_ext = "zip" if content_type == "application/zip" else ("jpg" if target == "jpeg" else target)
-    else:
-        content = convert_office(raw, filename, target)
-        content_type = MIME_TYPES.get(target, "application/octet-stream")
+    elif source_ext in TEXT_FORMATS:
+        content = convert_markdown(raw, filename, target)
+        content_type = MIME_TYPES[target]
         output_ext = target
+    else:
+        raise HTTPException(status_code=415, detail="This file type is not supported by the Vercel converter.")
+
+    if len(content) > MAX_OUTPUT_BYTES:
+        raise HTTPException(status_code=413, detail="The converted download is larger than the 4 MB limit.")
 
     safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename).stem).strip("._") or "converted-file"
     download_name = f"{safe_stem}.{output_ext}"

@@ -2,6 +2,10 @@ node_modules/
 .next/
 out/
 .venv/
+/backend/env/
+/backend/venv*/
+.vercel-local/
+.vercel/
 __pycache__/
 *.py[cod]
 .env

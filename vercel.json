@@ -1,4 +1,5 @@
 {
+  "$schema": "https://openapi.vercel.sh/vercel.json",
   "services": {
     "frontend": {
       "root": "."
@@ -10,12 +11,26 @@
   },
   "rewrites": [
     {
+      "source": "/api/storage/(.*)",
+      "destination": { "service": "frontend" }
+    },
+    {
+      "source": "/api/cron/(.*)",
+      "destination": { "service": "frontend" }
+    },
+    {
       "source": "/api/(.*)",
       "destination": { "service": "backend" }
     },
     {
       "source": "/(.*)",
       "destination": { "service": "frontend" }
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/cleanup",
+      "schedule": "0 3 * * *"
     }
   ]
 }
